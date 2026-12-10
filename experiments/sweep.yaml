@@ -13,6 +13,11 @@ failure_rates:
   - 0.25
   - 0.5
 seed: 42
+# Each cell runs `repeats` times in a seeded random order after a discarded warm-up
+# pass; comparison.json reports the median goodput plus min/max. One run per cell was
+# dominated by run-order effects (found by a 10-seed study).
+repeats: 5
+warmup: true
 num_workers: 1
 steps: 8
 batch_size: 4

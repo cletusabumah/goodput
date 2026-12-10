@@ -6,13 +6,23 @@ at a durable checkpoint (mean gap ≈ 1/rate steps, snapped to ckpt_interval)
 then resumes — the 1.5 path, so CI never SIGKILLs a matrix of workers.
 
 Writes comparison JSON + CSV for the Phase 2 goodput-vs-rate plot.
+
+Measurement hygiene: goodput on this toy is a ratio of
+microsecond-scale timers, so the first cell in a process paid cold-start costs
+(lazy init, first ``torch.save``, cold file cache) that moved goodput by tens of
+points and flipped the naive-vs-incremental gap with run order. ``run_sweep``
+therefore (a) runs a discarded warm-up cell per mode and (b) runs every cell
+``repeats`` times in a seeded random order and reports the median, plus the
+min/max, so position in the process cannot masquerade as a checkpoint effect.
 """
 
 from __future__ import annotations
 
 import csv
 import json
+import random
 import shutil
+import statistics
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -42,6 +52,19 @@ COMPARISON_FIELDS: tuple[str, ...] = (
     "useful_seconds",
     "steps_completed",
     "run_name",
+    "repeats",
+    "goodput_min",
+    "goodput_max",
+)
+
+# Per-cell numeric fields reported as the median across repeats.
+_MEDIAN_FIELDS: tuple[str, ...] = (
+    "goodput",
+    "wall_seconds",
+    "useful_seconds",
+    "ckpt_save_s",
+    "ckpt_restore_s",
+    "wasted_gpu_hours",
 )
 
 
@@ -55,6 +78,8 @@ class SweepSpec:
     ckpt_modes: tuple[CkptMode, ...]
     failure_rates: tuple[float, ...]
     output_dir: Path
+    repeats: int = 1
+    warmup: bool = True
 
 
 @dataclass
@@ -122,6 +147,11 @@ def load_sweep_yaml(path: str | Path, *, base: Settings | None = None) -> SweepS
     if any(r < 0 for r in failure_rates):
         raise ValueError("failure_rates must be >= 0")
 
+    repeats = int(data.pop("repeats", 1))
+    if repeats < 1:
+        raise ValueError("repeats must be >= 1")
+    warmup = bool(data.pop("warmup", True))
+
     output_dir_raw = data.pop("output_dir", None)
     unknown = sorted(k for k in data if k not in Settings.model_fields)
     if unknown:
@@ -139,6 +169,8 @@ def load_sweep_yaml(path: str | Path, *, base: Settings | None = None) -> SweepS
         ckpt_modes=tuple(ckpt_modes),
         failure_rates=failure_rates,
         output_dir=output_dir,
+        repeats=repeats,
+        warmup=warmup,
     )
 
 
@@ -262,19 +294,65 @@ def write_comparison(rows: list[dict[str, Any]], output_dir: Path) -> tuple[Path
     return json_path, csv_path
 
 
-def run_sweep(spec: SweepSpec) -> SweepResult:
-    rows: list[dict[str, Any]] = []
-    ckpt_root = Path(spec.settings.ckpt_dir)
-    for mode in spec.ckpt_modes:
-        for rate in spec.failure_rates:
-            cell_dir = ckpt_root / spec.name / f"{mode}-r{rate:g}"
-            report = run_sweep_cell(
-                spec.settings,
-                ckpt_mode=mode,
-                failure_rate=rate,
-                ckpt_dir=cell_dir,
-            )
-            rows.append(report)
+def _warm_up(spec: SweepSpec) -> None:
+    """
+    Run and discard one cell per mode so cold-start cost is not charged to whichever
+    real cell happens to run first. Covers both code paths: the clean train path
+    (rate 0) and crash + resume (first rate > 0).
+    """
+    rates = [0.0] if 0.0 in spec.failure_rates else []
+    crash = [r for r in spec.failure_rates if r > 0]
+    if crash:
+        rates.append(crash[0])
+    root = Path(spec.settings.ckpt_dir) / spec.name / "_warmup"
+    try:
+        for mode in spec.ckpt_modes:
+            for rate in rates:
+                run_sweep_cell(
+                    spec.settings,
+                    ckpt_mode=mode,
+                    failure_rate=rate,
+                    ckpt_dir=root / f"{mode}-r{rate:g}",
+                )
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
 
+
+def _median_report(reports: list[dict[str, Any]]) -> dict[str, Any]:
+    """Collapse repeats of one cell: median timings, plus goodput min/max and repeat count."""
+    row = dict(reports[-1])
+    for key in _MEDIAN_FIELDS:
+        row[key] = statistics.median(float(r[key]) for r in reports)
+    goodputs = [float(r["goodput"]) for r in reports]
+    row["repeats"] = len(reports)
+    row["goodput_min"] = min(goodputs)
+    row["goodput_max"] = max(goodputs)
+    return row
+
+
+def run_sweep(spec: SweepSpec) -> SweepResult:
+    cells = [(mode, rate) for mode in spec.ckpt_modes for rate in spec.failure_rates]
+    ckpt_root = Path(spec.settings.ckpt_dir)
+    if spec.warmup:
+        _warm_up(spec)
+
+    rng = random.Random(spec.settings.seed)
+    reports: dict[tuple[str, float], list[dict[str, Any]]] = {cell: [] for cell in cells}
+    for _ in range(spec.repeats):
+        order = list(cells)
+        if spec.repeats > 1:
+            rng.shuffle(order)  # seeded, so a rerun visits cells in the same orders
+        for mode, rate in order:
+            cell_dir = ckpt_root / spec.name / f"{mode}-r{rate:g}"
+            reports[(mode, rate)].append(
+                run_sweep_cell(
+                    spec.settings,
+                    ckpt_mode=mode,
+                    failure_rate=rate,
+                    ckpt_dir=cell_dir,
+                )
+            )
+
+    rows = [_median_report(reports[cell]) for cell in cells]
     json_path, csv_path = write_comparison(rows, spec.output_dir)
     return SweepResult(spec=spec, rows=rows, json_path=json_path, csv_path=csv_path)

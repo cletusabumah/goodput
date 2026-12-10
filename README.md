@@ -6,6 +6,8 @@ An ML infrastructure simulator that measures **goodput** — the fraction of GPU
 
 Inspired by Meta’s Llama cluster interruption story and Google’s TPU “goodput” problem: at large GPU counts, hardware failure is routine, and a naive restart-from-scratch job wastes enormous compute.
 
+Goodput here is the same ratio the [Llama 3 paper](https://arxiv.org/abs/2407.21783) calls *effective training time*: time spent on useful training over elapsed time. Meta reports above 90% for Llama 3, even though a 54-day snapshot of pre-training saw 419 unexpected interruptions.
+
 ## One-paragraph stack rationale
 
 **PyTorch** (CPU-first, optional CUDA) provides a realistic DDP-style training loop without requiring a production cluster. **Multi-process workers** (local spawn + Docker Compose “nodes”) simulate sharded training so we can SIGKILL / hang / corrupt a worker mid-run. **pydantic-settings** keeps every knob env-driven. **JSON experiment configs + artifact reports** replace a database and frontend for MVP — the deliverable is measured goodput curves, not a SaaS UI. **CI runs on CPU with mock providers and tiny fixtures**; no weight downloads, no GPUs required for green PRs. Local laptop for development; **Google Colab** for optional GPU demos; cloud VMs only if multi-node timing fidelity becomes a stretch goal.
@@ -72,6 +74,16 @@ goodput-run --sweep experiments/sweep.yaml --plot
 ```
 
 PNG lands at `artifacts/plots/goodput_vs_failure_rate.png` (gitignored). Full recipe: [`docs/testing.md`](docs/testing.md).
+
+A whole sweep cell on this toy takes a few milliseconds, so one-time startup costs landed on whichever cell ran first in a process and could flip the naive-vs-incremental gap. The sweep therefore runs discarded warm-up cells for each mode, then runs every cell `repeats` times (5 in `experiments/sweep.yaml`) in a seeded random order, and `comparison.json` reports the median goodput with its min and max.
+
+To check whether a gap holds up across seeds:
+
+```bash
+python scripts/seed_study.py --seeds 10
+```
+
+It runs the sweep once per seed, each in a fresh process, and prints for each failure rate the median gap, how many seeds had incremental ahead, and a split-half check: the median gaps over odd and even seeds must agree within 3 points.
 
 ## Latency table
 
