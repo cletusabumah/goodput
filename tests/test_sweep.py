@@ -208,3 +208,46 @@ def test_cli_sweep(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert code == 0
     assert (out / "sweeps" / "cli-sweep" / "comparison.json").is_file()
     assert (out / "sweeps" / "cli-sweep" / "comparison.csv").is_file()
+
+
+def test_run_sweep_repeats_warmup_and_median_fields(tmp_path: Path) -> None:
+    cfg = tmp_path / "rep-sweep.yaml"
+    cfg.write_text(
+        "\n".join(
+            [
+                "name: rep-sweep",
+                "mode: sweep",
+                "ckpt_modes: [naive, incremental]",
+                "failure_rates: [0.0, 0.5]",
+                "repeats: 3",
+                "warmup: true",
+                "num_workers: 1",
+                "steps: 6",
+                "ckpt_interval: 2",
+                "ckpt_full_every: 2",
+                "batch_size: 4",
+                "input_size: 8",
+                "hidden_size: 8",
+                "seed: 1",
+                f"ckpt_dir: {tmp_path / 'ckpts'}",
+                f"artifacts_dir: {tmp_path / 'artifacts'}",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    spec = load_sweep_yaml(cfg, base=Settings())
+    assert spec.repeats == 3 and spec.warmup is True
+    result = run_sweep(spec)
+    assert len(result.rows) == 4  # one row per cell, not per repeat
+    for row in result.rows:
+        assert row["repeats"] == 3
+        assert row["goodput_min"] <= row["goodput"] <= row["goodput_max"]
+    assert not (tmp_path / "ckpts" / "rep-sweep" / "_warmup").exists()
+
+
+def test_load_sweep_rejects_bad_repeats(tmp_path: Path) -> None:
+    path = tmp_path / "bad.yaml"
+    path.write_text("name: x\nmode: sweep\nrepeats: 0\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="repeats"):
+        load_sweep_yaml(path)
