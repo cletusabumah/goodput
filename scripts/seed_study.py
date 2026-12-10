@@ -11,6 +11,7 @@ for every failure rate:
   * whether both modes got the identical crash step in every seed,
   * a split-half check: the median gap over odd seeds vs even seeds. These should agree.
     (The first 10-seed study failed this badly: run order moved goodput by ~40 points.)
+    If either half has no seeds, the check reports NOT RUN, never PASS.
 
 Run it inside the environment where `pip install -e .` has been done (the same one
 you use for goodput-run):
@@ -92,6 +93,17 @@ def _fmt(value: float | None, signed: bool = True) -> str:
     return f"{value:+.2f}" if signed else f"{value:.2f}"
 
 
+def _rates(values: list[float]) -> str:
+    return ", ".join(f"{v:g}" for v in values)
+
+
+def _split_half(odd: float | None, even: float | None, order_tol: float) -> str:
+    """'pass' or 'fail' when both halves have seeds; 'not run' when either half is empty."""
+    if odd is None or even is None:
+        return "not run"
+    return "fail" if abs(odd - even) > order_tol else "pass"
+
+
 def summarize(seeds: list[int], order_tol: float = 3.0) -> tuple[str, list[dict]]:
     per_seed = {}
     for s in seeds:
@@ -122,6 +134,8 @@ def summarize(seeds: list[int], order_tol: float = 3.0) -> tuple[str, list[dict]
             same_schedule &= n.get("kill_at") == i.get("kill_at")
         if not gaps:
             continue
+        gap_odd = statistics.median(gaps_odd) if gaps_odd else None
+        gap_even = statistics.median(gaps_even) if gaps_even else None
         records.append(
             {
                 "failure_rate": rate,
@@ -138,8 +152,9 @@ def summarize(seeds: list[int], order_tol: float = 3.0) -> tuple[str, list[dict]
                 "gap_pp_max": max(gaps),
                 "incremental_ahead": sum(g > 0 for g in gaps),
                 "identical_crash_step": same_schedule,
-                "gap_pp_odd_seeds": statistics.median(gaps_odd) if gaps_odd else None,
-                "gap_pp_even_seeds": statistics.median(gaps_even) if gaps_even else None,
+                "gap_pp_odd_seeds": gap_odd,
+                "gap_pp_even_seeds": gap_even,
+                "split_half": _split_half(gap_odd, gap_even, order_tol),
                 "within_cell_spread_pp_median": statistics.median(spreads) if spreads else None,
             }
         )
@@ -161,22 +176,29 @@ def summarize(seeds: list[int], order_tol: float = 3.0) -> tuple[str, list[dict]
             f"| {_fmt(r['gap_pp_odd_seeds'])} / {_fmt(r['gap_pp_even_seeds'])} "
             f"| {_fmt(r['within_cell_spread_pp_median'], signed=False)} |"
         )
-    failures = [
-        r["failure_rate"]
-        for r in records
-        if r["gap_pp_odd_seeds"] is not None
-        and r["gap_pp_even_seeds"] is not None
-        and abs(r["gap_pp_odd_seeds"] - r["gap_pp_even_seeds"]) > order_tol
-    ]
-    verdict = (
-        "SPLIT-HALF CHECK: PASS (odd and even seeds agree within "
-        f"{order_tol:g} pp at every rate)."
-        if not failures
-        else "SPLIT-HALF CHECK: FAIL at crash rate(s) "
-        + ", ".join(f"{f:g}" for f in failures)
-        + f" (odd vs even seeds differ by more than {order_tol:g} pp). The harness is still "
-        "order- or state-dependent, so do not quote any gap from this table."
-    )
+    failures = [r["failure_rate"] for r in records if r["split_half"] == "fail"]
+    not_run = [r["failure_rate"] for r in records if r["split_half"] == "not run"]
+    if not records:
+        verdict = "SPLIT-HALF CHECK: NOT RUN (no crash rate has results for both modes)."
+    elif failures:
+        verdict = (
+            f"SPLIT-HALF CHECK: FAIL at crash rate(s) {_rates(failures)} (odd vs even seeds "
+            f"differ by more than {order_tol:g} pp). The harness is still order- or "
+            "state-dependent, so do not quote any gap from this table."
+        )
+        if not_run:
+            verdict += f" Not checked at {_rates(not_run)}: one half has no seeds."
+    elif not_run:
+        verdict = (
+            f"SPLIT-HALF CHECK: NOT RUN at crash rate(s) {_rates(not_run)}: there are no "
+            "odd or no even seeds to compare. Run at least 2 seeds, and rerun any seed "
+            "whose comparison.json is missing."
+        )
+    else:
+        verdict = (
+            "SPLIT-HALF CHECK: PASS (odd and even seeds agree within "
+            f"{order_tol:g} pp at every rate)."
+        )
     lines += [
         "",
         verdict,
